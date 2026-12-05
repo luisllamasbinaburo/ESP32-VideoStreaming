@@ -1,0 +1,128 @@
+#pragma once
+
+// Receives JPEG frames from the PC over TCP.
+//
+// The protocol is the one of lovyan03's ESP32_ScreenShotReceiver, so its
+// ScreenShotSender also works with this sketch:
+//
+//   ESP32 -> PC   "JPG\n"                       request one frame
+//   PC -> ESP32   'J' 'P' 'G' + uint32 length   7-byte header, length little endian
+//                 <length bytes of JPEG>
+//
+// The ESP32 asks for every frame, so the PC never sends faster than the
+// ESP32 can draw and nothing piles up in the buffers (low latency).
+
+#include <WiFi.h>
+#include "config.h"
+
+class FrameReceiver
+{
+public:
+	void Begin(uint16_t port)
+	{
+		_server.begin(port);
+		_server.setNoDelay(true);
+	}
+
+	bool HasClient() { return _client.connected(); }
+
+	// Call it often. Returns true when a complete JPEG is in Data() / Size().
+	// The data stays valid until the next call.
+	bool Poll(unsigned long now)
+	{
+		if (!_client.connected())
+		{
+			WiFiClient incoming = _server.accept();
+			if (!incoming) return false;
+
+			_client = incoming;
+			_client.setNoDelay(true);
+			_state = State::Header;
+			_received = 0;
+			RequestNext(now);
+			return false;
+		}
+
+		if (_client.available() > 0) _lastDataAt = now;
+
+		if (_state == State::Header)
+		{
+			ReadInto(_header, sizeof(_header));
+			if (_received < sizeof(_header))
+			{
+				if (_received == 0 && now - _requestedAt > FRAME_TIMEOUT_MS)
+				{
+					// The PC was not ready (or missed the request): ask again
+					RequestNext(now);
+				}
+				else if (_received > 0 && now - _lastDataAt > FRAME_TIMEOUT_MS)
+				{
+					Serial.println("Header timed out");
+					_client.stop();
+				}
+				return false;
+			}
+
+			_size = _header[3] | (_header[4] << 8) | (_header[5] << 16) | ((uint32_t)_header[6] << 24);
+			if (_header[0] != 'J' || _header[1] != 'P' || _header[2] != 'G' || _size == 0 || _size > MAX_JPEG_SIZE)
+			{
+				// Out of sync or too big: start again with a clean connection
+				Serial.printf("Bad frame header (size %u), dropping the connection\n", (unsigned)_size);
+				_client.stop();
+				return false;
+			}
+
+			_state = State::Body;
+			_received = 0;
+		}
+
+		ReadInto(_jpeg, _size);
+		if (_received < _size)
+		{
+			if (now - _lastDataAt > FRAME_TIMEOUT_MS)
+			{
+				Serial.println("Frame timed out");
+				_client.stop();
+			}
+			return false;
+		}
+
+		_state = State::Header;
+		_received = 0;
+		return true;
+	}
+
+	// Asks the PC for the next frame. Calling it right after Poll() returns true,
+	// before decoding, lets the PC capture and encode while the ESP32 draws.
+	void RequestNext(unsigned long now)
+	{
+		_client.print("JPG\n");
+		_requestedAt = now;
+	}
+
+	const uint8_t* Data() const { return _jpeg; }
+	size_t Size() const { return _size; }
+
+private:
+	enum class State { Header, Body };
+
+	WiFiServer _server;
+	WiFiClient _client;
+	State _state = State::Header;
+	uint8_t _header[7];
+	uint8_t _jpeg[MAX_JPEG_SIZE];
+	uint32_t _size = 0;
+	uint32_t _received = 0;
+	unsigned long _requestedAt = 0;
+	unsigned long _lastDataAt = 0;
+
+	void ReadInto(uint8_t* buffer, uint32_t length)
+	{
+		const int available = _client.available();
+		if (available <= 0 || _received >= length) return;
+
+		const uint32_t wanted = length - _received;
+		const int n = _client.read(buffer + _received, wanted < (uint32_t)available ? wanted : (uint32_t)available);
+		if (n > 0) _received += n;
+	}
+};
