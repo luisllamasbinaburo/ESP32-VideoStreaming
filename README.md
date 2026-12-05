@@ -1,9 +1,9 @@
-# ESP32-ScreenToLedMatrix
+# ESP32-VideoStreaming
 
-Stream your PC screen, a webcam or a video over WiFi to an M5StickC Plus and a 16×16 WS2812B LED matrix.
+Stream your PC screen, a webcam or a video over WiFi to the display of an M5StickC Plus.
 
 <p align="center">
-  <img src="docs/images/demo.gif" alt="An M5StickC Plus showing a smiley, a plasma, bouncing balls and scrolling text, and a 16x16 LED matrix showing the same images" width="586">
+  <img src="docs/images/demo.gif" alt="A PC desktop with the mouse moving over a few windows, and an M5StickC Plus showing the area around the pointer" width="710">
 </p>
 
 <p align="center">
@@ -14,19 +14,18 @@ Stream your PC screen, a webcam or a video over WiFi to an M5StickC Plus and a 1
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
 </p>
 
-A 16×16 LED matrix is a 256-pixel screen, so why not use it as a second monitor? A small program on the PC grabs a square of your screen (it follows the mouse pointer), your webcam or a video, shrinks it and sends it as JPEG over WiFi. The M5StickC Plus decodes each frame, shows it on its display next to a preview of the LEDs, and lights up the matrix.
+A small program on the PC grabs the part of your screen around the mouse pointer (or your webcam, or a video), shrinks it to the size of the ESP32 display and sends it as JPEG over WiFi. The ESP32 decodes each frame and shows it. Move the mouse and the little screen follows it.
 
-It is a silly project, but it shows a few useful tricks: streaming JPEG frames over TCP with flow control, decoding them on the ESP32, and shrinking an image to a few pixels so it still looks good.
+It is MJPEG in its simplest form: a stream of independent JPEG images. No video codec, no buffering, and it runs on a stock ESP32 without PSRAM.
 
 ## Features
 
-- **Three sources**: the screen around the mouse pointer (or a fixed square), a webcam, or a video file in a loop
+- **Three sources**: the screen around the mouse pointer (or a fixed area), a webcam, or a video file in a loop
+- **Fits any screen**: the ESP32 tells the PC its screen size, and the PC crops and scales each frame to it
 - **Low latency**: the ESP32 asks for each frame, so the PC never sends more than it can draw
-- **Good-looking LEDs**: area average to 16×16 (anti-aliasing) and gamma correction
-- **On-screen preview** of the frame and of the LEDs
-- **Mirror mode** for the webcam, and 4 brightness levels
-- Uses the protocol of lovyan03's [ESP32_ScreenShotReceiver](https://github.com/lovyan03/ESP32_ScreenShotReceiver), so its ScreenShotSender works too
-- **PC simulator** that runs the image code of the sketch and records the images in this README
+- **Frame rate on screen**, measured on the ESP32
+- **Mirror mode** for the webcam
+- Uses the frame protocol of lovyan03's [ESP32_ScreenShotReceiver](https://github.com/lovyan03/ESP32_ScreenShotReceiver)
 
 ## Contents
 
@@ -36,53 +35,43 @@ It is a silly project, but it shows a few useful tricks: streaming JPEG frames o
 - [Getting started](#getting-started)
 - [Sender options](#sender-options)
 - [Configuration](#configuration)
-- [Simulator](#simulator)
+- [Demo GIF](#demo-gif)
 - [Project structure](#project-structure)
 - [License](#license)
 
 ## How it works
 
 ```
- PC (sender)                                     M5StickC Plus
- ───────────                                     ─────────────
- grab screen / webcam / video                    "JPG\n"  ◄── request next frame
- crop centre square, shrink to 128×128     ───►  'JPG' + length + JPEG
- encode JPEG (quality 80)                        decode into the screen sprite
-                                                 average to 16×16 ──► gamma ──► FastLED
-                                                 draw LED preview, push to the display
+ PC (sender)                                        ESP32
+ ───────────                                        ─────
+                                            ◄────   "SIZE 240x135\n"   once, after connecting
+                                            ◄────   "JPG\n"            request a frame
+ grab screen / webcam / video
+ crop to the screen shape, shrink (area average)
+ encode JPEG (quality 80)
+ 'J' 'P' 'G' + uint32 length + JPEG data    ────►   decode into a sprite, push to the display
+                                            ◄────   "JPG\n"            (sent before decoding)
 ```
 
 ### 1. Request and send
 
-The ESP32 is a TCP server on port 63333. When the sender connects, the ESP32 sends `JPG\n` and the PC answers with one frame: the three letters `JPG`, the length as a 32-bit little-endian number, and the JPEG data.
+The ESP32 is a TCP server on port 63333. When the sender connects, the ESP32 tells it the size of its screen and asks for the first frame. The PC answers each `JPG\n` with one frame: the three letters `JPG`, the length as a 32-bit little-endian number, and the JPEG data.
 
 The ESP32 asks for the next frame as soon as one arrives, before decoding it. So the PC captures and encodes the next frame while the ESP32 draws the current one. And since the PC only sends when asked, frames never pile up in a buffer: what you see is always recent. If a request gets lost, the ESP32 asks again after one second.
 
 WiFi power saving is turned off (`WiFi.setSleep(false)`), because it adds a lot of delay to every frame.
 
-### 2. Decode
+### 2. Capture and shrink
 
-M5GFX decodes the JPEG straight into the sprite of the screen, scaled to fit a square (115×115 on the M5StickC Plus). Frames are small: a 128×128 JPEG at quality 80 is a few KB.
+By default the sender captures a rectangle 480 pixels wide around the mouse pointer, with the same shape as the ESP32 screen, so nothing is cut off. Webcam and video frames are cropped to that shape, centred.
 
-### 3. Shrink to 16×16
+The frame is shrunk with `INTER_AREA`, which averages all the pixels that fall in each output pixel. A simpler resize picks one pixel and skips the rest, so text and thin lines break up and shimmer when they move.
 
-Each LED gets the **average of the block of pixels it covers**, about 7×7 here. Picking one pixel per LED instead (nearest neighbour) would make thin lines and small text flicker or disappear as they move. With the average, a line that covers a quarter of a block lights its LED at a quarter of the brightness, so motion stays smooth.
+### 3. Decode and draw
 
-<p align="center">
-  <img src="docs/images/pipeline.gif" alt="A smiley with a 16x16 grid on top, the same smiley with one colour per block, and the LED matrix" width="808">
-  <br>
-  <em>Received frame → one colour per block → LEDs</em>
-</p>
+M5GFX decodes the JPEG into a sprite the size of the screen, and the sprite is pushed to the display in one go, so there is no tearing. Frames are small: a 240×135 JPEG at quality 80 is a few KB.
 
-### 4. Gamma
-
-A WS2812B at 50 % duty cycle does not look half as bright: it looks much brighter. Without correction dark colours look grey and everything seems washed out. Each channel goes through `255 × (value / 255) ^ 2.2` before going to FastLED. The preview on the screen shows the colours before this correction, which is how your eye sees the LEDs.
-
-The LED index comes from the wiring of the panel. Most 16×16 panels are one strip folded in a zig-zag, down the first column and up the next one:
-
-```cpp
-index = x * 16 + (x is odd ? 15 - y : y);
-```
+The frame rate depends on your WiFi and on what is on the screen (a busy image makes a bigger JPEG). The ESP32 shows it in the top left corner, with the average size of the frames.
 
 ## Hardware
 
@@ -93,32 +82,17 @@ index = x * 16 + (x is odd ? 15 - y : y);
 | M5StickC | 🟡 compiles, not tested |
 | M5Stack Core2 | 🟡 compiles, not tested |
 | M5Stack Core (Basic) | 🟡 compiles, not tested |
+| M5Stack CoreS3 | 🟡 compiles, not tested |
 
-Plus a WS2812B LED matrix (16×16 by default) and a 5 V power supply. On the M5StickC models G26 is on the HAT header; on the Core boards it is on the side header. Boards with an ESP32-S3 (CoreS3, AtomS3, Cardputer) use GPIO 26 for their memory, so they need another `LED_DATA_PIN`.
-
-<p align="center">
-  <img src="docs/images/wiring.svg" alt="Wiring: G26 to DIN, common GND, 5 V supply to the matrix" width="640">
-</p>
-
-| M5StickC Plus | LED matrix | 5 V supply |
-|---|---|---|
-| G26 | DIN | |
-| GND | GND | GND |
-| | 5V | +5 V |
-
-> [!WARNING]
-> 256 LEDs at full white draw about 15 A. The brightness levels go from 8 to 64 out of 255, but power the matrix from its own 5 V supply and connect the grounds together.
-
-The PC needs Windows (for the screen capture) and the [.NET 10 SDK](https://dotnet.microsoft.com/download). The PC and the ESP32 must be on the same network.
+No extra hardware is needed. The PC needs Windows (for the screen capture) and the [.NET 10 SDK](https://dotnet.microsoft.com/download). The PC and the ESP32 must be on the same network.
 
 ## Controls
 
 | Input | Action |
 |---|---|
-| Button A | LED brightness: 8, 16, 32, 64 (out of 255) |
-| Button B | Mirror the image left-right (useful with a webcam) |
+| Button A | Show / hide the frame rate |
 
-While no frames arrive, the screen shows the IP address of the ESP32 and the matrix shows a rainbow comet going round.
+While no frames arrive, the screen shows the IP address of the ESP32.
 
 ## Getting started
 
@@ -132,23 +106,20 @@ While no frames arrive, the screen shows the IP address of the ESP32 and the mat
 
    Then install **esp32** by Espressif Systems from *Tools → Board → Boards Manager*. Built with version **4.0.0**.
 
-2. Install the libraries from *Tools → Manage Libraries*:
-   - **M5Unified** by M5Stack, 0.3.1 or newer
-   - **M5GFX** by M5Stack, 0.3.1 or newer (installed together with M5Unified)
-   - **FastLED**, 3.10.10 or newer (3.5.0 does not compile with ESP32 core 4.x)
+2. Install **M5Unified** by M5Stack (0.3.1 or newer) from *Tools → Manage Libraries*. It installs **M5GFX** (0.3.1 or newer) too.
 
-3. In the `ScreenToLedMatrix` folder, copy `secrets.example.h` to `secrets.h` and write your WiFi name and password in it. `secrets.h` is in `.gitignore`.
+3. In the `VideoStreaming` folder, copy `secrets.example.h` to `secrets.h` and write your WiFi name and password in it. `secrets.h` is in `.gitignore`.
 
-4. Select *Tools → Board → esp32 → M5StickCPlus* (or M5StickCPlus2, M5StickC, M5Core2, M5Core) and the port.
+4. Select your board in *Tools → Board → esp32*: **M5StickCPlus** (or M5StickCPlus2, M5StickC, M5Core2, M5Core, M5CoreS3) and the port.
 
-5. Open `ScreenToLedMatrix/ScreenToLedMatrix.ino` and upload. The screen shows the IP address of the ESP32.
+5. Open `VideoStreaming/VideoStreaming.ino` and upload. The screen shows the IP address of the ESP32.
 
 With `arduino-cli`:
 
 ```
-arduino-cli lib install M5Unified M5GFX FastLED
-arduino-cli compile -b esp32:esp32:m5stack_stickc_plus ScreenToLedMatrix
-arduino-cli upload -b esp32:esp32:m5stack_stickc_plus -p COM3 ScreenToLedMatrix
+arduino-cli lib install M5Unified M5GFX
+arduino-cli compile -b esp32:esp32:m5stack_stickc_plus VideoStreaming
+arduino-cli upload -b esp32:esp32:m5stack_stickc_plus -p COM3 VideoStreaming
 ```
 
 ### 2. PC (sender)
@@ -156,10 +127,10 @@ arduino-cli upload -b esp32:esp32:m5stack_stickc_plus -p COM3 ScreenToLedMatrix
 From the repository folder, with the IP address shown on the ESP32:
 
 ```
-dotnet run --project sender/ScreenToLedMatrix.Sender -c Release -- --host 192.168.1.50
+dotnet run --project sender/VideoStreaming.Sender -c Release -- --host 192.168.1.50
 ```
 
-Move the mouse: the matrix shows the 400×400 square around the pointer. Press Ctrl+C to stop.
+Move the mouse: the ESP32 shows the area around the pointer. Press Ctrl+C to stop.
 
 ## Sender options
 
@@ -172,70 +143,66 @@ sender --host <ESP32 IP> [source] [options]
 | `--host <ip>` | (required) | IP address of the ESP32 |
 | `--webcam [index]` | | Use a webcam (0 if no index is given) |
 | `--video <file>` | | Play a video file in a loop, in real time |
-| `--region <x,y,size>` | | A fixed square of the screen instead of following the mouse |
-| `--capture-size <px>` | 400 | Side of the square around the mouse pointer |
-| `--size <px>` | 128 | Side of the JPEG sent to the ESP32 |
+| `--region <x,y,w,h>` | | A fixed part of the screen instead of following the mouse |
+| `--capture-width <px>` | 480 | Width of the area around the mouse pointer |
+| `--mirror` | | Flip the image left-right (handy with a webcam) |
 | `--quality <1-100>` | 80 | JPEG quality |
 | `--max-fps <n>` | 30 | Frame rate limit |
+| `--size <w>x<h>` | screen size | Frame size, if you want something else than what the ESP32 reports |
 | `--port <n>` | 63333 | TCP port of the ESP32 |
 
 Examples:
 
 ```
-dotnet run --project sender/ScreenToLedMatrix.Sender -c Release -- --host 192.168.1.50 --webcam
-dotnet run --project sender/ScreenToLedMatrix.Sender -c Release -- --host 192.168.1.50 --video clip.mp4
-dotnet run --project sender/ScreenToLedMatrix.Sender -c Release -- --host 192.168.1.50 --region 100,100,600
+dotnet run --project sender/VideoStreaming.Sender -c Release -- --host 192.168.1.50 --webcam --mirror
+dotnet run --project sender/VideoStreaming.Sender -c Release -- --host 192.168.1.50 --video clip.mp4
+dotnet run --project sender/VideoStreaming.Sender -c Release -- --host 192.168.1.50 --region 0,0,1920,1080
 ```
 
-Webcam and video frames are cropped to their centre square.
+A smaller `--capture-width` zooms in (good for text), a bigger one zooms out. While the Windows session is locked the screen cannot be captured, and the sender sends black frames.
 
 ## Configuration
 
-Everything is in [`ScreenToLedMatrix/config.h`](ScreenToLedMatrix/config.h):
+Everything is in [`VideoStreaming/config.h`](VideoStreaming/config.h):
 
 | Constant | Default | Meaning |
 |---|---|---|
-| `LED_DATA_PIN` | 26 | Data pin of the matrix |
-| `MATRIX_WIDTH` / `MATRIX_HEIGHT` | 16 / 16 | Size of the matrix |
-| `MATRIX_COLUMN_MAJOR` | `true` | The strip runs along columns (`false`: along rows) |
-| `MATRIX_SERPENTINE` | `true` | Every other column (or row) runs backwards |
-| `BRIGHTNESS_LEVELS` | 8, 16, 32, 64 | Brightness levels of button A |
-| `LED_GAMMA` | 2.2 | Gamma correction |
 | `TCP_PORT` | 63333 | Port the ESP32 listens on |
-| `MAX_JPEG_SIZE` | 32 KB | Biggest frame accepted |
+| `MAX_JPEG_SIZE` | 64 KB | Biggest frame accepted |
 | `FRAME_TIMEOUT_MS` | 1000 | Ask for a frame again after this long without data |
-| `IDLE_AFTER_MS` | 3000 | Go back to the waiting animation after this long without frames |
+| `IDLE_AFTER_MS` | 3000 | Show the waiting screen after this long without frames |
+| `PREFER_LANDSCAPE` | `true` | Rotate portrait screens (M5StickC) to landscape |
+| `SHOW_STATS_AT_START` | `true` | Show the frame rate from the start |
 
-If your image appears mirrored, rotated or scrambled on the matrix, change `MATRIX_COLUMN_MAJOR` and `MATRIX_SERPENTINE`.
+## Demo GIF
 
-## Simulator
-
-[`tools/simulator`](tools/simulator) compiles the image code of the sketch (`LedImage.cpp` and `Ui.h`) on a PC, against a small fake of M5Unified, and records the images of this README.
+The animation at the top is drawn by [`tools/demo-gif`](tools/demo-gif), a small C++ program. It is an illustration, not a recording.
 
 ```
-cmake -S tools/simulator -B tools/simulator/build
-cmake --build tools/simulator/build --config Release
-tools/simulator/build/Release/screen_sim docs/images
+cmake -S tools/demo-gif -B tools/demo-gif/build
+cmake --build tools/demo-gif/build --config Release
+tools/demo-gif/build/Release/demo_gif docs/images
 ```
 
 ## Project structure
 
 ```
-ScreenToLedMatrix/              Arduino sketch
-├── ScreenToLedMatrix.ino       setup() and loop(): WiFi, buttons, decode, LEDs
-├── config.h                    tunable constants
-├── secrets.example.h           copy to secrets.h with your WiFi credentials
-├── FrameReceiver.h             TCP server and frame protocol
-├── LedImage.h/.cpp             16x16 average, gamma, LED index, idle animation
-└── Ui.h                        screen layout and LED preview
-sender/ScreenToLedMatrix.Sender .NET 10 console app: capture, crop, JPEG, TCP
-tools/simulator/                PC simulator that records docs/images
+VideoStreaming/              Arduino sketch
+├── VideoStreaming.ino       setup() and loop(): WiFi, decode, display, frame rate
+├── config.h                 tunable constants
+├── secrets.example.h        copy to secrets.h with your WiFi credentials
+└── FrameReceiver.h          TCP server and frame protocol
+sender/VideoStreaming.Sender .NET 10 console app: capture, crop, resize, JPEG, TCP
+tools/demo-gif/              draws docs/images/demo.gif
 ```
+
+## Related
+
+- [DEMO-ESP32-TFT-Sprite-to-WS2812B-matrix](https://github.com/luisllamasbinaburo/DEMO-ESP32-TFT-Sprite-to-WS2812B-matrix): its `07_Streaming` example uses this sender to show your screen on a 16×16 LED matrix.
+- [DEMO-ESP32-camera-MJPEG-with-OpenCV](https://github.com/luisllamasbinaburo/DEMO-ESP32-camera-MJPEG-with-OpenCV): the other way round, from an ESP32 camera to OpenCV on the PC.
 
 ## License
 
 [MIT](LICENSE).
 
-Made by [Luis Llamas](https://www.luisllamas.es). Based on [ESP32_ScreenShotReceiver](https://github.com/lovyan03/ESP32_ScreenShotReceiver) by [lovyan03](https://github.com/lovyan03), author of LovyanGFX (the graphics core of M5GFX), whose idea and protocol this project follows.
-
-More about LED matrices on the blog: [WS2812B LED matrix with Arduino](https://www.luisllamas.es/en/ws2812b-led-matrix-arduino/). For drawing on the matrix with sprites, see [DEMO-ESP32-TFT-Sprite-to-WS2812B-matrix](https://github.com/luisllamasbinaburo/DEMO-ESP32-TFT-Sprite-to-WS2812B-matrix).
+Made by [Luis Llamas](https://www.luisllamas.es). Based on [ESP32_ScreenShotReceiver](https://github.com/lovyan03/ESP32_ScreenShotReceiver) by [lovyan03](https://github.com/lovyan03), author of LovyanGFX (the graphics core of M5GFX), whose idea and frame protocol this project follows.

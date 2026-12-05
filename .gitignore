@@ -16,8 +16,8 @@ Release/
 *.user
 build/
 
-# Simulator build output
-tools/simulator/build/
+# Demo GIF build output
+tools/demo-gif/build/
 
 # OS
 Thumbs.db

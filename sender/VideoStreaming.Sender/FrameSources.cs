@@ -4,53 +4,76 @@ using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using OpenCvSharp;
 
-namespace ScreenToLedMatrix.Sender;
+namespace VideoStreaming.Sender;
 
 /// <summary>Something that gives one image (BGR) every time it is asked.</summary>
 public interface IFrameSource : IDisposable
 {
     string Description { get; }
-    Mat Grab();
+
+    /// <param name="aspect">width / height of the ESP32 screen. Sources that can
+    /// choose their shape use it; the others are cropped later by the encoder.</param>
+    Mat Grab(double aspect);
 }
 
 /// <summary>
-/// A square of the screen. By default it follows the mouse pointer, so you can
-/// "point" the LED matrix at anything on your desktop.
+/// A rectangle of the screen. By default it follows the mouse pointer, so you
+/// can "point" the ESP32 at anything on your desktop.
 /// </summary>
 public sealed class ScreenSource : IFrameSource
 {
     private readonly Rectangle? _fixedRegion;
-    private readonly int _size;
-    private readonly Bitmap _bitmap;
-    private readonly Graphics _graphics;
+    private readonly int _captureWidth;
+    private Bitmap? _bitmap;
+    private Graphics? _graphics;
+    private bool _warned;
 
-    public ScreenSource(int size, Rectangle? fixedRegion)
+    public ScreenSource(int captureWidth, Rectangle? fixedRegion)
     {
+        _captureWidth = captureWidth;
         _fixedRegion = fixedRegion;
-        _size = fixedRegion?.Width ?? size;
-        var height = fixedRegion?.Height ?? size;
-        _bitmap = new Bitmap(_size, height, PixelFormat.Format24bppRgb);
-        _graphics = Graphics.FromImage(_bitmap);
     }
 
     public string Description => _fixedRegion is { } r
         ? $"screen region {r.X},{r.Y} {r.Width}x{r.Height}"
-        : $"screen, {_size}x{_size} square around the mouse pointer";
+        : $"screen, {_captureWidth} px wide around the mouse pointer";
 
-    public Mat Grab()
+    public Mat Grab(double aspect)
     {
-        var region = _fixedRegion ?? AroundCursor();
-        _graphics.CopyFromScreen(region.Location, System.Drawing.Point.Empty, region.Size);
+        var region = _fixedRegion ?? AroundCursor(aspect);
+        if (_bitmap is null || _bitmap.Width != region.Width || _bitmap.Height != region.Height)
+        {
+            _graphics?.Dispose();
+            _bitmap?.Dispose();
+            _bitmap = new Bitmap(region.Width, region.Height, PixelFormat.Format24bppRgb);
+            _graphics = Graphics.FromImage(_bitmap);
+        }
+        try
+        {
+            _graphics!.CopyFromScreen(region.Location, System.Drawing.Point.Empty, region.Size);
+            _warned = false;
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            // Windows refuses screen captures while the session is locked or on the
+            // secure desktop (UAC prompts). Send black frames until it is back.
+            if (!_warned) Console.WriteLine($"{Environment.NewLine}Cannot capture the screen ({ex.Message}). Is the session locked?");
+            _warned = true;
+            _graphics!.Clear(Color.Black);
+        }
         return BitmapToMat(_bitmap);
     }
 
-    private Rectangle AroundCursor()
+    // Same shape as the ESP32 screen, so nothing has to be cropped
+    private Rectangle AroundCursor(double aspect)
     {
         var desktop = SystemInformation.VirtualScreen;
+        var w = Math.Min(_captureWidth, desktop.Width);
+        var h = Math.Min((int)Math.Round(w / aspect), desktop.Height);
         var cursor = Cursor.Position;
-        var x = Math.Clamp(cursor.X - _size / 2, desktop.Left, desktop.Right - _size);
-        var y = Math.Clamp(cursor.Y - _size / 2, desktop.Top, desktop.Bottom - _size);
-        return new Rectangle(x, y, _size, _size);
+        var x = Math.Clamp(cursor.X - w / 2, desktop.Left, desktop.Right - w);
+        var y = Math.Clamp(cursor.Y - h / 2, desktop.Top, desktop.Bottom - h);
+        return new Rectangle(x, y, w, h);
     }
 
     private static Mat BitmapToMat(Bitmap bitmap)
@@ -77,8 +100,8 @@ public sealed class ScreenSource : IFrameSource
 
     public void Dispose()
     {
-        _graphics.Dispose();
-        _bitmap.Dispose();
+        _graphics?.Dispose();
+        _bitmap?.Dispose();
     }
 }
 
@@ -98,7 +121,7 @@ public sealed class WebcamSource : IFrameSource
 
     public string Description => $"webcam {_index}";
 
-    public Mat Grab()
+    public Mat Grab(double aspect)
     {
         var frame = new Mat();
         if (!_capture.Read(frame) || frame.Empty()) throw new InvalidOperationException("The camera did not return a frame");
@@ -131,7 +154,7 @@ public sealed class VideoSource : IFrameSource
 
     public string Description => $"video {Path.GetFileName(_path)} ({_fps:0.#} fps)";
 
-    public Mat Grab()
+    public Mat Grab(double aspect)
     {
         var wanted = (long)(_clock.Elapsed.TotalSeconds * _fps);
         while (_frameNumber < wanted)

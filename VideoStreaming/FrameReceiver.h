@@ -2,15 +2,14 @@
 
 // Receives JPEG frames from the PC over TCP.
 //
-// The protocol is the one of lovyan03's ESP32_ScreenShotReceiver, so its
-// ScreenShotSender also works with this sketch:
-//
-//   ESP32 -> PC   "JPG\n"                       request one frame
-//   PC -> ESP32   'J' 'P' 'G' + uint32 length   7-byte header, length little endian
+//   ESP32 -> PC   "SIZE <w>x<h>\n"               once, after connecting: the screen size
+//   ESP32 -> PC   "JPG\n"                         request one frame
+//   PC -> ESP32   'J' 'P' 'G' + uint32 length     7-byte header, length little endian
 //                 <length bytes of JPEG>
 //
 // The ESP32 asks for every frame, so the PC never sends faster than the
 // ESP32 can draw and nothing piles up in the buffers (low latency).
+// The JPG part is the protocol of lovyan03's ESP32_ScreenShotReceiver.
 
 #include <WiFi.h>
 #include "config.h"
@@ -18,8 +17,13 @@
 class FrameReceiver
 {
 public:
-	void Begin(uint16_t port)
+	// width x height: the size the PC should send (the screen size)
+	void Begin(uint16_t port, int width, int height)
 	{
+		_width = width;
+		_height = height;
+		// On the heap: a 64 KB global array does not fit in the static RAM of the ESP32
+		if (!_jpeg) _jpeg = (uint8_t*)malloc(MAX_JPEG_SIZE);
 		_server.begin(port);
 		_server.setNoDelay(true);
 	}
@@ -39,6 +43,7 @@ public:
 			_client.setNoDelay(true);
 			_state = State::Header;
 			_received = 0;
+			_client.printf("SIZE %dx%d\n", _width, _height);
 			RequestNext(now);
 			return false;
 		}
@@ -110,11 +115,12 @@ private:
 	WiFiClient _client;
 	State _state = State::Header;
 	uint8_t _header[7];
-	uint8_t _jpeg[MAX_JPEG_SIZE];
+	uint8_t* _jpeg = nullptr;
 	uint32_t _size = 0;
 	uint32_t _received = 0;
 	unsigned long _requestedAt = 0;
 	unsigned long _lastDataAt = 0;
+	int _width = 0, _height = 0;
 
 	void ReadInto(uint8_t* buffer, uint32_t length)
 	{

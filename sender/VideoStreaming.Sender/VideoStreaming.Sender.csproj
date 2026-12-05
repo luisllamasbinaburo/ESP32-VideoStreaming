@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>sender</AssemblyName>
-    <RootNamespace>ScreenToLedMatrix.Sender</RootNamespace>
+    <RootNamespace>VideoStreaming.Sender</RootNamespace>
   </PropertyGroup>
 
   <ItemGroup>
